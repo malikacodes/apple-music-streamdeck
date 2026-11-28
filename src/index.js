@@ -1,19 +1,18 @@
 // The only file that talks to Stream Deck. It hears presses and turns and
 // sends pictures back. The drawing is in draw.js and everything that asks
 // Music something is in music.js, with the queue's bookkeeping in
-// queue.js.
+// queue.js. What a dial's turn does to the sound is in turns.js, and the
+// two dials that browse and play my queue are in queue-dials.js.
 import streamDeck, { action, SingletonAction } from "@elgato/streamdeck";
 import {
   drawAddTo,
   drawAirPlay,
-  drawCollection,
   drawFavorite,
   drawMultimedia,
   drawNotice,
   drawNowPlaying,
   drawPlayback,
   drawPlayPlaylist,
-  drawQueue,
   drawRepeat,
   drawSearch,
   drawShuffle,
@@ -24,6 +23,8 @@ import { deckChoices, whereToOpen } from "./decks.js";
 import * as music from "./music.js";
 import { poll } from "./poll.js";
 import * as queue from "./queue.js";
+import { queueDials } from "./queue-dials.js";
+import { makeTurns, stepOf, turnsOf } from "./turns.js";
 
 // Keep this at "info". The "trace" level writes every message between the
 // plugin and Stream Deck into the log file, and that includes the global
@@ -77,10 +78,10 @@ let artFailing = false;
 let queueRead = false;
 async function readMusic() {
   // While a turn is sending, and for a moment after, the read is skipped
-  // (see turning() below). The timer keeps ticking, so the first tick
+  // (see turning() in turns.js). The timer keeps ticking, so the first tick
   // after the turn catches up on everything, Music closing or the song
   // changing included, and fetches the art with it.
-  if (turning()) return;
+  if (turns.turning()) return;
   const status = await music.status();
   if (!queueRead && status.running) {
     queueRead = true;
@@ -342,75 +343,10 @@ class NowPlaying extends MusicAction {
   }
 }
 
-// Music won't let a script set its own mute, so muting is mine: the
-// volume goes to 0 and the level it was at is kept here, and the next
-// push puts it back. If the volume moves away from 0 some other way
-// (Music's own slider), it isn't muted any more. A read that was already
-// on its way when I pushed still says the old volume, so the first two
-// seconds after a mute don't count.
-let mutedFrom = null;
-let mutedAt = 0;
-function isMuted() {
-  const settled = Date.now() - mutedAt > NOTICE_MS && !sendingVolume;
-  if (mutedFrom !== null && settled && now?.running && now.volume > 0) mutedFrom = null;
-  return mutedFrom !== null || Boolean(now?.muted);
-}
-
-// Turning fast sends lots of small turns, each a few hundred
-// milliseconds of AppleScript. So the number on the strip moves on every
-// turn, but only one volume script runs at a time, and when it's done
-// it sends whatever the number is by then. Nothing piles up, and the
-// last turn always wins. A turn while muted starts from the level it
-// was muted at, like the volume keys on my keyboard.
-let wantedVolume = null;
-let sendingVolume = false;
-async function sendVolume(level, turned) {
-  wantedVolume = Math.max(0, Math.min(100, level));
-  lastTurnSend = Date.now();
-  guess({ volume: wantedVolume });
-  if (turned) drawTurned(turned);
-  else await redrawVolume();
-  if (sendingVolume) return true;
-  sendingVolume = true;
-  try {
-    let sent;
-    do {
-      sent = wantedVolume;
-      if (!(await music.setVolume(sent))) return false;
-      lastTurnSend = Date.now();
-    } while (wantedVolume !== sent);
-    // The spin is over, so every dial showing the volume catches up
-    // once, the other one included.
-    if (turned) await redrawVolume();
-    return true;
-  } finally {
-    sendingVolume = false;
-    wantedVolume = null;
-  }
-}
-
-// A turn is in progress while a volume or seek script is running and
-// for a second and a half after the last one (the same TRUST_MS my
-// Audio Dial uses). During that time the once a second read doesn't
-// ask Music anything, for two reasons:
-//   - Music's own volume lags a turn, so a read landing mid-turn put
-//     its older number back on the strip and the next click started
-//     from there.
-//   - Music answers one script at a time. A status read is about 380 ms,
-//     a volume change about 190, so a read that landed in the middle of
-//     a spin made every change behind it wait, and the sound caught up
-//     in lurches.
-// After the window the read is trusted again, which also puts a wrong
-// guess right.
-const TRUST_MS = 1500;
-let lastTurnSend = 0;
-// If the Mac's clock is set back (a time zone change, a sync), "since"
-// goes negative, and without the >= 0 the read would be skipped until
-// the clock caught up again.
-function turning() {
-  const since = Date.now() - lastTurnSend;
-  return sendingVolume || sendingPosition || (since >= 0 && since < TRUST_MS);
-}
+// The volume, my mute and the scrubbing are worked out in turns.js. It
+// gets what Music said last, the guess below, and the redraw for the
+// dials that show the volume, and it keeps the rest to itself.
+const turns = makeTurns({ status: () => now, guess, redrawVolume });
 
 // Only the dials that show the volume: Volume, and Multimedia when its
 // turn changes the volume. Everything else waits for the once a second
@@ -420,135 +356,36 @@ async function redrawVolume() {
   await Promise.all(showing.map(([kind, target]) => kind.render(target)));
 }
 
-// During a spin, only the dial I'm turning redraws, and at most once
-// every DRAW_MS. Stream Deck takes about ten pictures a second for the
-// whole plugin, and a fast spin is more clicks than that. Every click
-// used to redraw this strip and the Multimedia one (about 50 KB with
-// its album art), twenty pictures a second, and the deck froze the
-// strips while it caught up. The sound isn't held back: every click
-// still goes into wantedVolume and gets sent.
-//
-// The first click draws straight away so the dial feels instant. A
-// click inside the window asks for one more picture at its end (one
-// setTimeout, a single shot, not a repeating timer), which draws
-// whatever the number is by then, so the last picture is always the
-// last number. The other dial catches up once when the spin's sends
-// are done (see sendVolume).
-const DRAW_MS = 100;
-let turnDrawnAt = 0;
-let turnDrawLater = null;
-let turnTarget = null;
-function drawTurned(turned) {
-  turnTarget = turned;
-  const wait = DRAW_MS - (Date.now() - turnDrawnAt);
-  if (wait <= 0 && !turnDrawLater) {
-    turnDrawnAt = Date.now();
-    void turned.kind.render(turned.target);
-    return;
-  }
-  turnDrawLater ??= setTimeout(() => {
-    turnDrawLater = null;
-    turnDrawnAt = Date.now();
-    void turnTarget.kind.render(turnTarget.target);
-  }, Math.max(0, wait));
-}
-
-function turnVolume(ticks, step, turned) {
-  if (!now?.running) return true;
-  const from = wantedVolume ?? mutedFrom ?? now.volume;
-  mutedFrom = null;
-  return sendVolume(from + ticks * step, turned);
-}
-
-function toggleMute() {
-  if (!now?.running) return true;
-  if (isMuted()) {
-    const back = mutedFrom ?? 50;
-    mutedFrom = null;
-    return sendVolume(back);
-  }
-  mutedFrom = now.volume;
-  mutedAt = Date.now();
-  return sendVolume(0);
-}
-
-// Settings arrive as text, or not at all on a dial I've never opened
-// the settings of. A step that isn't one of the menu's choices is 3,
-// the same as my Audio Dial, so the two dials turn alike.
-function stepOf(settings) {
-  const step = Number(settings.step);
-  return [1, 2, 3, 5, 10].includes(step) ? step : 3;
-}
-
 class Volume extends MusicAction {
   strip = true;
 
   draw(status, settings) {
-    return drawVolume({ volume: status.volume, muted: isMuted(), color: settings.volumeColor });
+    return drawVolume({ volume: status.volume, muted: turns.isMuted(), color: settings.volumeColor });
   }
 
   turn(target, ticks, status, settings) {
-    return turnVolume(ticks, stepOf(settings), { kind: this, target });
+    return turns.turnVolume(ticks, stepOf(settings), { kind: this, target });
   }
 
   press() {
-    return toggleMute();
+    return turns.toggleMute();
   }
-}
-
-// Scrubbing on the Multimedia dial: five seconds a click, back or
-// forward, never past the end of the song. It's sent the way the volume
-// is (one script at a time, the last click wins, the strip redraws at
-// most every DRAW_MS), and the once a second read sits out the same
-// window after, or its older position would drag the bar back. That's
-// the second copy of sendVolume's loop; a third would be the time to
-// make them one.
-const SEEK_S = 5;
-let wantedPosition = null;
-let sendingPosition = false;
-async function seekBy(ticks, turned) {
-  if (!now?.running || !now.id) return true;
-  const from = wantedPosition ?? now.position;
-  wantedPosition = Math.max(0, Math.min(Math.max(0, now.duration - 1), from + ticks * SEEK_S));
-  lastTurnSend = Date.now();
-  guess({ position: wantedPosition });
-  drawTurned(turned);
-  if (sendingPosition) return true;
-  sendingPosition = true;
-  try {
-    let sent;
-    do {
-      sent = wantedPosition;
-      if (!(await music.seek(sent))) return false;
-      lastTurnSend = Date.now();
-    } while (wantedPosition !== sent);
-    return true;
-  } finally {
-    sendingPosition = false;
-    wantedPosition = null;
-  }
-}
-
-// What the Multimedia dial's turn does, from its dropdown: the volume
-// unless the settings say skip songs or scrub through the song.
-function turnsOf(settings) {
-  return ["track", "seek"].includes(settings?.turns) ? settings.turns : "volume";
 }
 
 class Multimedia extends MusicAction {
   strip = true;
 
   draw(status, settings) {
-    return drawMultimedia({ ...status, muted: isMuted(), turns: turnsOf(settings), color: settings.volumeColor });
+    return drawMultimedia({ ...status, muted: turns.isMuted(), turns: turnsOf(settings), color: settings.volumeColor });
   }
 
   // A turn changes the volume, scrubs through the song, or skips songs,
   // whichever the settings say. A fast spin is still one song, because
   // a spin of five clicks shouldn't skip five songs by accident.
   turn(target, ticks, status, settings) {
-    const turns = turnsOf(settings);
-    if (turns === "volume") return turnVolume(ticks, 3, { kind: this, target });
-    if (turns === "seek") return seekBy(ticks, { kind: this, target });
+    const does = turnsOf(settings);
+    if (does === "volume") return turns.turnVolume(ticks, 3, { kind: this, target });
+    if (does === "seek") return turns.seekBy(ticks, { kind: this, target });
     return music.control(ticks > 0 ? "next" : "previous").then(async (open) => {
       await this.render(target);
       return open;
@@ -595,8 +432,7 @@ async function fetchTiles() {
     fetchingTiles = false;
   }
 }
-const sourceKey = (source) => `${source.kind}:${source.id ?? source.name}:${source.artist ?? ""}`;
-const sourceArt = (source) => artFor(sourceKey(source), () => music.sourceArt(source));
+const sourceArt = (source) => artFor(queue.sourceKey(source), () => music.sourceArt(source));
 
 // Plays a playlist, album or artist through the queue, shuffled if
 // shuffle is on. "empty" gets a notice, since the press did nothing.
@@ -609,7 +445,7 @@ async function play(kind, target, source) {
 // Is this source the one my queue is playing from right now?
 function playingFrom(source) {
   const from = queue.remembered()?.source;
-  return Boolean(from && queueLive() && sourceKey(from) === sourceKey(source));
+  return Boolean(from && queueLive() && queue.sourceKey(from) === queue.sourceKey(source));
 }
 
 // The Play Playlist key's choice. The settings page saves it as text
@@ -663,112 +499,16 @@ class PlayPlaylist extends MusicAction {
 // without a restart.
 const LIST_MS = 60000;
 
-class Collection extends MusicAction {
-  strip = true;
-  lists = new Map();
-  picks = new Map();
-  readAt = new Map();
-
-  async onWillAppear(ev) {
-    await super.onWillAppear(ev);
-    await this.load(ev.action);
-  }
-
-  async onDidReceiveSettings(ev) {
-    this.settings.set(ev.action.id, ev.payload.settings ?? {});
-    await this.load(ev.action);
-  }
-
-  browse(target) {
-    const browse = this.settings.get(target.id)?.browse;
-    return ["albums", "artists"].includes(browse) ? browse : "playlists";
-  }
-
-  async load(target) {
-    try {
-      const browse = this.browse(target);
-      const list = browse === "albums" ? await music.albums() : browse === "artists" ? await music.artists() : await music.playlists();
-      this.lists.set(target.id, list);
-      this.readAt.set(target.id, Date.now());
-    } catch (err) {
-      streamDeck.logger.error(`Couldn't read my ${this.browse(target)}: ${err.message}`);
-    }
-    await this.render(target);
-  }
-
-  // The highlighted item, remembered by what it is, not by its place,
-  // so a refreshed list doesn't move the highlight.
-  at(target) {
-    const list = this.lists.get(target.id) ?? [];
-    const picked = this.picks.get(target.id);
-    return Math.max(0, list.findIndex((item) => sourceKey(item) === picked));
-  }
-
-  // Until the list has been read once, the strip only says what it's
-  // going to show. "No playlists" there would be a fib for a second.
-  draw(status, settings, target) {
-    if (!this.lists.has(target.id)) return drawStripNotice(`My ${this.browse(target)}`, { dim: true });
-    const list = this.lists.get(target.id);
-    const at = this.at(target);
-    // Only the three tiles on the strip ask for art.
-    const items = list.map((item, i) => {
-      const near = list.length <= 3 || [0, 1, list.length - 1].includes((i - at + list.length) % list.length);
-      return { name: item.name, art: near ? sourceArt(item) : null };
-    });
-    return drawCollection({ items, at, empty: `No ${this.browse(target)}` });
-  }
-
-  turn(target, ticks) {
-    const list = this.lists.get(target.id) ?? [];
-    if (list.length === 0) return true;
-    const next = (((this.at(target) + ticks) % list.length) + list.length) % list.length;
-    this.picks.set(target.id, sourceKey(list[next]));
-    return this.render(target).then(() => true);
-  }
-
-  async press(target) {
-    if (Date.now() - (this.readAt.get(target.id) ?? 0) > LIST_MS) await this.load(target);
-    const list = this.lists.get(target.id) ?? [];
-    if (list.length === 0) return this.notice(target, `No ${this.browse(target)}`);
-    return play(this, target, list[this.at(target)]);
-  }
-}
-
-class Queue extends MusicAction {
-  strip = true;
-  picks = new Map();
-
-  async onWillAppear(ev) {
-    await super.onWillAppear(ev);
-    await queue.refresh().catch((err) => streamDeck.logger.error(`Couldn't read the queue playlist: ${err.message}`));
-    await this.render(ev.action);
-  }
-
-  // Before Music has answered once, "Play from a dial" might not be
-  // true yet, so the strip only says what it is.
-  draw(status, settings, target) {
-    if (status.running === undefined) return drawStripNotice("Queue", { dim: true });
-    const view = queue.queueView(status, queue.current(), this.picks.get(target.id));
-    const art = view.track ? artFor(view.track.id, () => music.queueArt(view.number, view.track.id)) : null;
-    return drawQueue({ view, art, now: status });
-  }
-
-  turn(target, ticks, status) {
-    const picked = queue.turnPick(status, queue.current(), this.picks.get(target.id), ticks);
-    if (picked) this.picks.set(target.id, picked);
-    return this.render(target).then(() => true);
-  }
-
-  // Plays the highlighted song. The highlight then falls back to "up
-  // next", since the song it was on is now the one playing.
-  async press(target, status) {
-    const view = queue.queueView(status, queue.current(), this.picks.get(target.id));
-    if (!view.live) return this.notice(target, "Play from a dial first");
-    if (!view.track) return true;
-    this.picks.delete(target.id);
-    return queue.jump(view.number);
-  }
-}
+// The two dials that browse and play through my queue are in
+// queue-dials.js. They're built from MusicAction, so it's handed in,
+// along with the helpers above that they share with the keys.
+const { Collection, Queue } = queueDials(MusicAction, {
+  play,
+  artFor,
+  sourceArt,
+  listMs: LIST_MS,
+  log: (line) => streamDeck.logger.error(line),
+});
 
 // The Add to playlist key. Its settings page lists only my playlists
 // (a song can't be added to an album), saved the same way as Play

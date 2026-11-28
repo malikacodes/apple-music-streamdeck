@@ -15,6 +15,11 @@ import * as music from "./music.js";
 export const FIRST = 50;
 export const CHUNK = 80;
 
+// One line of text that stands for a playlist, album or artist, so two
+// of them can be compared and a tile's art can be filed under it. Two
+// albums can share a name, which is why the artist is in there.
+export const sourceKey = (source) => `${source.kind}:${source.id ?? source.name}:${source.artist ?? ""}`;
+
 // A fair shuffle (Fisher-Yates: walk from the end, swap each song with
 // a random one at or before it). "random" is handed in so a test can
 // make it predictable.
